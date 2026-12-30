@@ -21,6 +21,7 @@ import os
 import random
 import threading
 import time
+import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,7 +67,6 @@ def record(kind, identity, status, via):
             "device": identity["User-Agent"][:60],
             "lang": identity["Accept-Language"].split(",")[0],
             "source": identity.get("Referer") or "direct",
-            "ip": via,                          # proxy url or "direct"
             "status": status,
         })
 
@@ -103,6 +103,20 @@ def bot_loop(proxies):
         deadline = time.time() + random.uniform(MIN_WAIT, MAX_WAIT)
         while time.time() < deadline and _running.is_set():
             time.sleep(0.5)
+
+
+def keepalive_loop(port):
+    """Ping this service every 10 minutes so the free Render instance
+    never hits its 15-minute idle sleep — keeps the bot on 24/7."""
+    external = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+    target = (external + "/status") if external else f"http://127.0.0.1:{port}/status"
+    while True:
+        time.sleep(600)
+        try:
+            req = urllib.request.Request(target, headers={"User-Agent": "keepalive/1.0"})
+            urllib.request.build_opener().open(req, timeout=15)
+        except Exception:
+            pass  # a missed ping just means one extra wake-up later
 
 
 def snapshot():
@@ -188,13 +202,14 @@ PAGE = """<!DOCTYPE html>
   </div>
 
   <table>
-    <thead><tr><th>Time (UTC)</th><th>Type</th><th>Device</th><th>Language</th><th>Source</th><th>IP used</th><th>Status</th></tr></thead>
-    <tbody id="rows"><tr><td colspan="7" class="muted">loading…</td></tr></tbody>
+    <thead><tr><th>Time (UTC)</th><th>Type</th><th>Device</th><th>Language</th><th>Source</th><th>Status</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="6" class="muted">loading…</td></tr></tbody>
   </table>
 
   <p class="note">Start resumes the bot (visits every 20–90s with fresh device fingerprints); Stop pauses it
   without losing stats; Reset clears the counters. After a Render restart the system comes back ON automatically
-  (BOT_ENABLED=true default).</p>
+  (BOT_ENABLED=true default). A built-in keep-alive pings the service every 10 minutes so the free Render
+  instance stays awake 24/7.</p>
 </div>
 
 <script>
@@ -223,10 +238,9 @@ function load(){
         '<td>'+v.device+'</td>'+
         '<td class="muted">'+v.lang+'</td>'+
         '<td class="muted">'+v.source.replace('https://','').replace('/','')+'</td>'+
-        '<td class="muted">'+v.ip+'</td>'+
         '<td class="ok">'+v.status+'</td></tr>';
     }).join('');
-    document.getElementById('rows').innerHTML = rows || '<tr><td colspan="7" class="muted">no visits yet…</td></tr>';
+    document.getElementById('rows').innerHTML = rows || '<tr><td colspan="6" class="muted">no visits yet…</td></tr>';
   }).catch(function(){ /* keep last values on transient errors */ });
 }
 function control(action){
@@ -302,6 +316,7 @@ def main():
 
     t = threading.Thread(target=bot_loop, args=(proxies,), daemon=True)
     t.start()
+    threading.Thread(target=keepalive_loop, args=(port,), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     state = "ON" if initial_on else "OFF (press Start)"
     print(f"[render-bot] control panel on :{port} — bot {state}, IP mode: {mode}")
