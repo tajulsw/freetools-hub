@@ -346,7 +346,14 @@ class Handler(BaseHTTPRequestHandler):
         # GET control links: /start, /stop, /reset, /speed?value=fast —
         # so the bot can be driven from a plain clickable link
         path, _, query = self.path.partition("?")
-        if path == "/status":
+        if path == "/health":
+            # lightweight health endpoint for cron-job.org ping
+            d = snapshot()
+            self._send(json.dumps({"ok": True, "running": d["running"],
+                                   "visits": d["visits"], "clicks": d["clicks"],
+                                   "egress_ip": d["egress_ip"]}).encode("utf-8"),
+                       "application/json")
+        elif path == "/status":
             self._send(json.dumps(snapshot()).encode("utf-8"), "application/json")
         elif path in ("/start", "/stop", "/reset"):
             if path == "/start":
