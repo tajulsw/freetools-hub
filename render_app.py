@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
-Render web service: traffic bot + live dashboard.
+Render web service: controllable traffic-bot system with live dashboard.
 
 - Binds to $PORT (Render requirement).
-- "/"      -> dashboard UI (visits, clicks, devices, sources, IPs, income estimate)
-- "/status"-> JSON stats
-- Runs the traffic loop in a background thread: fresh device identity per visit
+- "/"        -> control panel + dashboard UI
+                (Start / Stop / Reset buttons, live stats, visit log)
+- "/status"  -> JSON stats
+- "/control" -> POST {"action": "start"|"stop"|"restart"} to drive the bot
+- The bot loop runs in a background thread: fresh device identity per visit
   (random User-Agent / language / referer), random 20-90s pacing, 100%
   click-through to the Adsterra direct link.
-- Proxy/IP rotation ON: loads proxies.txt if present, plus a free public proxy
+- Proxy/IP rotation: loads proxies.txt if present, plus a free public proxy
   list at startup; falls back to direct connection when no proxy works.
+- BOT_ENABLED env var (default "true") sets the initial state — so after any
+  Render restart/redeploy the system comes back ON automatically.
 """
 
 import json
@@ -27,12 +31,14 @@ import traffic_bot as bot
 MIN_WAIT = 20.0
 MAX_WAIT = 90.0
 CLICK_THROUGH = 1.0
+PROXY_TIMEOUT = 8          # seconds before falling back to direct
 
-# income estimate per direct-link click (Adsterra payouts vary by offer/GEO;
-# this is a rough range, real numbers live in the Adsterra dashboard)
+# income estimate per direct-link click (rough range; real $ lives in the
+# Adsterra dashboard)
 EST_MIN_PER_CLICK = 0.001   # ~$1 per 1000 clicks
 EST_MAX_PER_CLICK = 0.010   # ~$10 per 1000 clicks
 
+_running = threading.Event()
 _stats = {
     "visits": 0,
     "clicks": 0,
@@ -67,9 +73,14 @@ def record(kind, identity, status, via):
 
 def bot_loop(proxies):
     while True:
+        # wait here while stopped — resumes instantly on Start
+        if not _running.wait(timeout=1):
+            continue
+
         identity = bot.make_identity()
         try:
-            status, via = bot.visit(bot.SITE_URL, identity, proxies, proxy_timeout=8)
+            status, via = bot.visit(bot.SITE_URL, identity, proxies,
+                                    proxy_timeout=PROXY_TIMEOUT)
             with _lock:
                 _stats["visits"] += 1
                 _stats["last_status"] = status
@@ -77,24 +88,31 @@ def bot_loop(proxies):
         except Exception:
             with _lock:
                 _stats["failures"] += 1
-        if random.random() < CLICK_THROUGH:
+
+        if random.random() < CLICK_THROUGH and _running.is_set():
             try:
-                status2, via2 = bot.visit(bot.ADSTERRA_LINK, identity, proxies, proxy_timeout=8)
+                status2, via2 = bot.visit(bot.ADSTERRA_LINK, identity, proxies,
+                                          proxy_timeout=PROXY_TIMEOUT)
                 with _lock:
                     _stats["clicks"] += 1
                 record("click", identity, status2, via2)
             except Exception:
                 pass
-        time.sleep(random.uniform(MIN_WAIT, MAX_WAIT))
+
+        # interruptible pacing sleep — Stop takes effect within ~1s
+        deadline = time.time() + random.uniform(MIN_WAIT, MAX_WAIT)
+        while time.time() < deadline and _running.is_set():
+            time.sleep(0.5)
 
 
 def snapshot():
     with _lock:
         data = dict(_stats)
-        data["recent"] = list(_recent)[::-1]   # newest first
+        data["recent"] = list(_recent)[::-1]    # newest first
         data["uptime_seconds"] = round(time.time() - data["started_at"])
         data["est_income_min"] = round(data["clicks"] * EST_MIN_PER_CLICK, 2)
         data["est_income_max"] = round(data["clicks"] * EST_MAX_PER_CLICK, 2)
+    data["running"] = _running.is_set()
     return data
 
 
@@ -103,23 +121,38 @@ PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta http-equiv="refresh" content="60">
-<title>Traffic Bot Dashboard — FreeTools Hub</title>
+<title>Traffic Bot Control Panel — FreeTools Hub</title>
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --text:#e2e8f0; --muted:#94a3b8;
-          --accent:#38bdf8; --accent2:#a78bfa; --ok:#4ade80; }
+          --accent:#38bdf8; --accent2:#a78bfa; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; }
   * { margin:0; padding:0; box-sizing:border-box; }
   body { font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); padding:24px; }
   .wrap { max-width:1100px; margin:0 auto; }
   h1 { font-size:1.5rem; background:linear-gradient(90deg,var(--accent),var(--accent2));
        -webkit-background-clip:text; background-clip:text; color:transparent; margin-bottom:4px; }
-  .sub { color:var(--muted); font-size:.9rem; margin-bottom:20px; }
+  .sub { color:var(--muted); font-size:.9rem; margin-bottom:18px; }
+
+  .controls { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:22px; }
+  .controls button {
+    border:none; border-radius:10px; padding:10px 22px; font-size:.95rem; font-weight:700;
+    cursor:pointer; color:#0f172a; transition:transform .12s ease, opacity .12s ease;
+  }
+  .controls button:hover { transform:translateY(-2px); }
+  .controls button:disabled { opacity:.45; cursor:default; transform:none; }
+  #btnStart { background:var(--ok); }
+  #btnStop  { background:var(--warn); }
+  #btnReset { background:var(--accent2); }
+  .state { margin-left:auto; display:flex; align-items:center; gap:8px; font-weight:700; }
+  .dot { width:12px; height:12px; border-radius:50%; background:var(--bad); }
+  .dot.on { background:var(--ok); box-shadow:0 0 10px rgba(74,222,128,.7); }
+
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:14px; margin-bottom:22px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
   .card .label { color:var(--muted); font-size:.75rem; text-transform:uppercase; letter-spacing:.05em; margin-bottom:6px; }
   .card .value { font-size:1.6rem; font-weight:700; }
   .card .value.ok { color:var(--ok); }
   .card .hint { color:var(--muted); font-size:.75rem; margin-top:4px; }
+
   table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line);
           border-radius:12px; overflow:hidden; font-size:.85rem; }
   th, td { padding:9px 12px; text-align:left; border-bottom:1px solid var(--line); }
@@ -129,20 +162,28 @@ PAGE = """<!DOCTYPE html>
   .badge.site { background:rgba(56,189,248,.15); color:var(--accent); }
   .badge.click { background:rgba(167,139,250,.15); color:var(--accent2); }
   .muted { color:var(--muted); }
+  .ok { color:var(--ok); }
   .note { color:var(--muted); font-size:.8rem; margin-top:14px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>Traffic Bot Dashboard</h1>
-  <div class="sub">FreeTools Hub · tajulsw.github.io/freetools-hub · auto-refreshes every 60s</div>
+  <h1>Traffic Bot Control Panel</h1>
+  <div class="sub">FreeTools Hub · tajulsw.github.io/freetools-hub · stats refresh every 10s</div>
+
+  <div class="controls">
+    <button id="btnStart">▶ Start</button>
+    <button id="btnStop">⏸ Stop</button>
+    <button id="btnReset">↺ Reset stats</button>
+    <div class="state"><span class="dot" id="dot"></span><span id="stateText">…</span></div>
+  </div>
 
   <div class="cards">
     <div class="card"><div class="label">Site visits</div><div class="value" id="visits">–</div><div class="hint">pages loaded</div></div>
     <div class="card"><div class="label">Direct-link clicks</div><div class="value" id="clicks">–</div><div class="hint">to Adsterra offer</div></div>
-    <div class="card"><div class="label">Est. income</div><div class="value ok" id="income">–</div><div class="hint">estimate only — real $ in Adsterra dashboard</div></div>
+    <div class="card"><div class="label">Est. income</div><div class="value ok" id="income">–</div><div class="hint">estimate — real $ in Adsterra dashboard</div></div>
     <div class="card"><div class="label">Failures</div><div class="value" id="failures">–</div><div class="hint">failed requests</div></div>
-    <div class="card"><div class="label">Uptime</div><div class="value" id="uptime">–</div><div class="hint">since bot start</div></div>
+    <div class="card"><div class="label">Uptime</div><div class="value" id="uptime">–</div><div class="hint">since start/reset</div></div>
     <div class="card"><div class="label">Proxy / IP rotation</div><div class="value" id="proxies">–</div><div class="hint">proxies in rotation</div></div>
   </div>
 
@@ -151,9 +192,9 @@ PAGE = """<!DOCTYPE html>
     <tbody id="rows"><tr><td colspan="7" class="muted">loading…</td></tr></tbody>
   </table>
 
-  <p class="note">Income figure is an estimate ($1–$10 per 1000 direct-link clicks depending on offer &amp; GEO).
-  Actual earnings are shown in your Adsterra dashboard. "IP used" shows the proxy per visit, or "direct" when
-  no proxy was available.</p>
+  <p class="note">Start resumes the bot (visits every 20–90s with fresh device fingerprints); Stop pauses it
+  without losing stats; Reset clears the counters. After a Render restart the system comes back ON automatically
+  (BOT_ENABLED=true default).</p>
 </div>
 
 <script>
@@ -161,8 +202,15 @@ function fmtUptime(s){
   var h=Math.floor(s/3600), m=Math.floor(s%3600/60), sec=s%60;
   return (h? h+"h ":"")+(m? m+"m ":"")+sec+"s";
 }
+function setState(running){
+  document.getElementById('dot').className = 'dot' + (running ? ' on' : '');
+  document.getElementById('stateText').textContent = running ? 'RUNNING' : 'STOPPED';
+  document.getElementById('btnStart').disabled = running;
+  document.getElementById('btnStop').disabled = !running;
+}
 function load(){
   fetch('/status').then(function(r){return r.json();}).then(function(d){
+    setState(d.running);
     document.getElementById('visits').textContent = d.visits;
     document.getElementById('clicks').textContent = d.clicks;
     document.getElementById('income').textContent = '$'+d.est_income_min+'–$'+d.est_income_max;
@@ -181,6 +229,15 @@ function load(){
     document.getElementById('rows').innerHTML = rows || '<tr><td colspan="7" class="muted">no visits yet…</td></tr>';
   }).catch(function(){ /* keep last values on transient errors */ });
 }
+function control(action){
+  fetch('/control', {method:'POST', headers:{'Content-Type':'application/json'},
+                     body: JSON.stringify({action: action})})
+    .then(function(r){return r.json();})
+    .then(function(d){ setState(d.running); load(); });
+}
+document.getElementById('btnStart').addEventListener('click', function(){ control('start'); });
+document.getElementById('btnStop').addEventListener('click', function(){ control('stop'); });
+document.getElementById('btnReset').addEventListener('click', function(){ control('restart'); });
 load();
 setInterval(load, 10000);
 </script>
@@ -190,18 +247,42 @@ setInterval(load, 10000);
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/status":
-            body = json.dumps(snapshot()).encode("utf-8")
-            ctype = "application/json"
-        else:
-            body = PAGE.encode("utf-8")
-            ctype = "text/html; charset=utf-8"
+    def _send(self, body, ctype):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/status":
+            self._send(json.dumps(snapshot()).encode("utf-8"), "application/json")
+        else:
+            self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+
+    def do_POST(self):
+        if self.path == "/control":
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            try:
+                data = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                data = {}
+            action = str(data.get("action", ""))
+            if action == "start":
+                _running.set()
+            elif action == "stop":
+                _running.clear()
+            elif action == "restart":
+                with _lock:
+                    _stats.update(visits=0, clicks=0, failures=0,
+                                  started_at=time.time(), last_status=None)
+                    _recent.clear()
+                _running.set()
+            self._send(json.dumps({"ok": True, "action": action,
+                                   "running": _running.is_set()}).encode("utf-8"),
+                       "application/json")
+        else:
+            self._send(b'{"error": "not found"}', "application/json")
 
     def log_message(self, *args):
         pass
@@ -209,14 +290,21 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("PORT", 10000))
+    # default ON — after any restart/redeploy the system runs automatically
+    initial_on = os.environ.get("BOT_ENABLED", "true").strip().lower() != "false"
+    if initial_on:
+        _running.set()
+
     proxies = load_all_proxies()
     with _lock:
         _stats["proxies_available"] = len(proxies)
     mode = f"{len(proxies)} proxies in rotation" if proxies else "direct (no proxies)"
+
     t = threading.Thread(target=bot_loop, args=(proxies,), daemon=True)
     t.start()
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"[render-bot] dashboard on :{port} — bot running, IP mode: {mode}")
+    state = "ON" if initial_on else "OFF (press Start)"
+    print(f"[render-bot] control panel on :{port} — bot {state}, IP mode: {mode}")
     server.serve_forever()
 
 
