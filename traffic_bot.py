@@ -88,7 +88,7 @@ def fetch_proxies_online():
         with urllib.request.urlopen(req, timeout=15) as r:
             text = r.read().decode("utf-8", errors="ignore")
         lines = [l.strip() for l in text.splitlines() if "." in l and ":" in l]
-        return random.sample(lines, min(len(lines), 50)) if lines else []
+        return lines
     except Exception:
         return []
 
@@ -110,10 +110,31 @@ def build_opener(proxy):
     return urllib.request.build_opener(proxy_handler)
 
 
+def check_proxy(proxy, timeout=6):
+    """True only if the proxy really fetches a page right now."""
+    try:
+        opener = build_opener(proxy if "://" in proxy else "http://" + proxy)
+        req = urllib.request.Request(SITE_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with opener.open(req, timeout=timeout) as r:
+            return r.status == 200 and bool(r.read().strip())
+    except Exception:
+        return False
+
+
+def working_proxies(proxies, limit=60):
+    """Health-check proxies concurrently; return only ones that work."""
+    from concurrent.futures import ThreadPoolExecutor
+    pool = list(proxies)
+    random.shuffle(pool)
+    pool = pool[:300]
+    with ThreadPoolExecutor(max_workers=40) as ex:
+        ok = [p for p, good in zip(pool, ex.map(check_proxy, pool)) if good]
+    return ok[:limit]
+
+
 def visit(url, identity, proxies, click_through=False, proxy_timeout=20):
-    """One visit; tries a random proxy first, falls back to direct."""
-    candidates = [random.choice(proxies)] if proxies else []
-    candidates.append(None)  # direct fallback
+    """One visit; tries up to 5 working proxies, direct only if none loaded."""
+    candidates = random.sample(proxies, min(len(proxies), 5)) if proxies else [None]
     last_err = None
     for proxy in candidates:
         try:

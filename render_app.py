@@ -42,10 +42,9 @@ CLICK_THROUGH = 1.0
 PROXY_TIMEOUT = 8          # seconds before falling back to direct
 KEEPALIVE_EVERY = 600      # seconds between self-pings (Render sleeps at 15 min)
 
-# income estimate per direct-link click (rough range; real $ lives in the
-# Adsterra dashboard)
-EST_MIN_PER_CLICK = 0.001   # ~$1 per 1000 clicks
-EST_MAX_PER_CLICK = 0.010   # ~$10 per 1000 clicks
+PROXY_REFRESH = 900        # re-fetch + health-check proxies every 15 min
+STATS_FILE = os.environ.get("STATS_FILE", "stats.json")
+CONTROL_TOKEN = os.environ.get("CONTROL_TOKEN", "")
 
 _running = threading.Event()
 _settings = {"min_wait": SPEED_PRESETS["normal"][0],
@@ -56,6 +55,8 @@ _stats = {
     "visits": 0,
     "clicks": 0,
     "failures": 0,
+    "click_failures": 0,
+    "proxies_loaded": 0,
     "started_at": time.time(),
     "proxies_available": 0,
     "last_status": None,
@@ -65,11 +66,53 @@ _lock = threading.Lock()
 _adsterra_cache = {"at": 0, "data": None}
 
 
-def load_all_proxies():
-    proxies = bot.load_proxies("proxies.txt")
-    if not proxies:
-        proxies = bot.fetch_proxies_online()
-    return proxies
+_proxies = []
+_proxies_lock = threading.Lock()
+
+
+def refresh_proxies():
+    """Fetch the free list, keep only proxies that pass a live check."""
+    global _proxies
+    raw = bot.load_proxies("proxies.txt") or bot.fetch_proxies_online()
+    good = bot.working_proxies(raw) if raw else []
+    with _proxies_lock:
+        _proxies = good
+    with _lock:
+        _stats["proxies_loaded"] = len(raw)
+        _stats["proxies_available"] = len(good)
+    print(f"[proxy] {len(good)}/{len(raw)} proxies passed live check")
+    return good
+
+
+def proxy_refresh_loop():
+    while True:
+        time.sleep(PROXY_REFRESH)
+        try:
+            refresh_proxies()
+        except Exception as e:
+            print(f"[proxy] refresh failed: {e}")
+
+
+def save_stats():
+    try:
+        with _lock:
+            data = {k: _stats[k] for k in ("visits", "clicks", "failures", "click_failures")}
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def load_stats():
+    try:
+        with open(STATS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        with _lock:
+            for k in ("visits", "clicks", "failures", "click_failures"):
+                if isinstance(data.get(k), int):
+                    _stats[k] = data[k]
+    except Exception:
+        pass
 
 
 def fetch_egress_ip():
@@ -100,13 +143,15 @@ def record(kind, identity, status, via):
         })
 
 
-def bot_loop(proxies):
+def bot_loop():
     while True:
         # wait here while stopped — resumes instantly on Start
         if not _running.wait(timeout=1):
             continue
 
         identity = bot.make_identity()
+        with _proxies_lock:
+            proxies = list(_proxies)
         try:
             status, via = bot.visit(bot.SITE_URL, identity, proxies,
                                     proxy_timeout=PROXY_TIMEOUT)
@@ -117,6 +162,7 @@ def bot_loop(proxies):
         except Exception:
             with _lock:
                 _stats["failures"] += 1
+            save_stats()
 
         if random.random() < CLICK_THROUGH and _running.is_set():
             try:
@@ -126,7 +172,10 @@ def bot_loop(proxies):
                     _stats["clicks"] += 1
                 record("click", identity, status2, via2)
             except Exception:
-                pass
+                with _lock:
+                    _stats["click_failures"] += 1
+                    _stats["failures"] += 1
+            save_stats()
 
         # interruptible pacing sleep — Stop takes effect within ~1s
         with _lock:
@@ -205,8 +254,6 @@ def snapshot():
         data = dict(_stats)
         data["recent"] = list(_recent)[::-1]    # newest first
         data["uptime_seconds"] = round(time.time() - data["started_at"])
-        data["est_income_min"] = round(data["clicks"] * EST_MIN_PER_CLICK, 2)
-        data["est_income_max"] = round(data["clicks"] * EST_MAX_PER_CLICK, 2)
     data["adsterra"] = adsterra_stats()
     data["running"] = _running.is_set()
     data["egress_ip"] = _egress_ip
@@ -314,7 +361,7 @@ PAGE = """<!DOCTYPE html>
     <div class="card"><div class="label">Total income (Adsterra)</div><div class="value ok" id="income">–</div><div class="hint" id="incomeHint">loading real revenue…</div></div>
     <div class="card"><div class="label">Failures</div><div class="value" id="failures">–</div><div class="hint">failed requests</div></div>
     <div class="card"><div class="label">Uptime</div><div class="value" id="uptime">–</div><div class="hint">since start/reset</div></div>
-    <div class="card"><div class="label">Proxy / IP rotation</div><div class="value" id="proxies">–</div><div class="hint">proxies in rotation</div></div>
+    <div class="card"><div class="label">Working proxies</div><div class="value" id="proxies">–</div><div class="hint">proxies in rotation</div></div>
   </div>
 
   <table>
@@ -349,8 +396,8 @@ function load(){
     var a=d.adsterra||{};
     if(a.ok){document.getElementById('income').textContent='$'+Number(a.revenue_total).toFixed(2);
       document.getElementById('incomeHint').textContent='today $'+Number(a.revenue_today).toFixed(2)+' · 30d $'+Number(a.revenue_30d).toFixed(2)+' · clicks '+a.clicks_total;}
-    else{document.getElementById('income').textContent='$'+d.est_income_min+'–$'+d.est_income_max;
-      document.getElementById('incomeHint').textContent='estimate — '+(a.error||'Adsterra API not connected');}
+    else{document.getElementById('income').textContent='API off';
+      document.getElementById('incomeHint').textContent=(a.error||'Adsterra API not connected');}
     document.getElementById('failures').textContent = d.failures;
     document.getElementById('uptime').textContent = fmtUptime(d.uptime_seconds);
     document.getElementById('proxies').textContent = d.proxies_available;
@@ -367,10 +414,18 @@ function load(){
   }).catch(function(){ /* keep last values on transient errors */ });
 }
 function control(payload){
-  fetch('/control', {method:'POST', headers:{'Content-Type':'application/json'},
+  var tok = localStorage.getItem('controlToken') || '';
+  fetch('/control', {method:'POST', headers:{'Content-Type':'application/json','X-Control-Token':tok},
                      body: JSON.stringify(payload)})
     .then(function(r){return r.json();})
-    .then(function(d){ setState(d.running); load(); });
+    .then(function(d){
+      if(d && d.error==='unauthorized'){
+        var t = prompt('Control password দিন:');
+        if(t){ localStorage.setItem('controlToken', t); control(payload); }
+        return;
+      }
+      setState(d.running); load();
+    });
 }
 document.getElementById('btnStart').addEventListener('click', function(){ control({action:'start'}); });
 document.getElementById('btnStop').addEventListener('click', function(){ control({action:'stop'}); });
@@ -407,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(adsterra_stats()).encode("utf-8"), "application/json")
         elif path == "/status":
             self._send(json.dumps(snapshot()).encode("utf-8"), "application/json")
-        elif path in ("/start", "/stop", "/reset"):
+        elif path in ("/start", "/stop", "/reset") and not CONTROL_TOKEN:
             if path == "/start":
                 _running.set()
             elif path == "/stop":
@@ -421,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps({"ok": True, "action": path,
                                    "running": _running.is_set()}).encode("utf-8"),
                        "application/json")
-        elif path == "/speed":
+        elif path == "/speed" and not CONTROL_TOKEN:
             qs = parse_qs(query)
             v = (qs.get("value", ["normal"])[0] or "normal").lower()
             if v in SPEED_PRESETS:
@@ -436,6 +491,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/control":
+            if CONTROL_TOKEN and self.headers.get("X-Control-Token") != CONTROL_TOKEN:
+                self._send(json.dumps({"ok": False, "error": "unauthorized"}).encode(), "application/json")
+                return
             length = int(self.headers.get("Content-Length", 0) or 0)
             try:
                 data = json.loads(self.rfile.read(length) or b"{}")
@@ -475,13 +533,13 @@ def main():
     if initial_on:
         _running.set()
 
-    proxies = load_all_proxies()
+    load_stats()
     fetch_egress_ip()
-    with _lock:
-        _stats["proxies_available"] = len(proxies)
-    mode = f"{len(proxies)} proxies in rotation" if proxies else "direct (no proxies)"
+    mode = "proxy check running in background"
+    threading.Thread(target=refresh_proxies, daemon=True).start()
 
-    threading.Thread(target=bot_loop, args=(proxies,), daemon=True).start()
+    threading.Thread(target=bot_loop, daemon=True).start()
+    threading.Thread(target=proxy_refresh_loop, daemon=True).start()
     threading.Thread(target=keepalive_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     state = "ON" if initial_on else "OFF (press Start)"
