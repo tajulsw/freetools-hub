@@ -166,7 +166,8 @@ def adsterra_stats():
         data={"ok":False,"error":"ADSTERRA_API_TOKEN not set"}
         _adsterra_cache.update(at=now,data=data); return data
     today=datetime.now(timezone.utc).date()
-    start=today-timedelta(days=29)
+    start=today-timedelta(days=364)
+    start30=(today-timedelta(days=29)).isoformat()
     url=("https://api3.adsterratools.com/publisher/stats.json"
          f"?start_date={start.isoformat()}&finish_date={today.isoformat()}&group_by[]=date")
     try:
@@ -178,7 +179,7 @@ def adsterra_stats():
         def num(x):
             try: return float(str(x).replace("$","").replace(",",""))
             except Exception: return 0.0
-        rev=imp=clk=0.0; today_rev=0.0; rows=[]
+        rev=imp=clk=0.0; rev30=imp30=clk30=0.0; today_rev=0.0; rows=[]
         for it in items:
             if not isinstance(it,dict): continue
             r_=num(it.get("revenue",it.get("income",it.get("earnings",0))))
@@ -186,10 +187,11 @@ def adsterra_stats():
             c_=num(it.get("clicks",it.get("click",0)))
             d=str(it.get("date",""))[:10]
             rev+=r_; imp+=i_; clk+=c_
+            if d>=start30: rev30+=r_; imp30+=i_; clk30+=c_
             if d==today.isoformat(): today_rev+=r_
             rows.append({"date":d,"revenue":round(r_,4),"impressions":int(i_),"clicks":int(c_)})
-        data={"ok":True,"revenue_30d":round(rev,4),"revenue_today":round(today_rev,4),
-              "impressions_30d":int(imp),"clicks_30d":int(clk),
+        data={"ok":True,"revenue_total":round(rev,4),"revenue_30d":round(rev30,4),"revenue_today":round(today_rev,4),
+              "impressions_total":int(imp),"clicks_total":int(clk),"impressions_30d":int(imp30),"clicks_30d":int(clk30),
               "cpm":round(rev/imp*1000,4) if imp else 0,
               "ctr":round(clk/imp*100,3) if imp else 0,
               "days":rows[-30:],"updated_at":datetime.now(timezone.utc).isoformat()}
@@ -309,7 +311,7 @@ PAGE = """<!DOCTYPE html>
   <div class="cards">
     <div class="card"><div class="label">Site visits</div><div class="value" id="visits">–</div><div class="hint">pages loaded</div></div>
     <div class="card"><div class="label">Direct-link clicks</div><div class="value" id="clicks">–</div><div class="hint">to Adsterra offer</div></div>
-    <div class="card"><div class="label">Real income (Adsterra)</div><div class="value ok" id="income">–</div><div class="hint" id="incomeHint">loading real revenue…</div></div>
+    <div class="card"><div class="label">Total income (Adsterra)</div><div class="value ok" id="income">–</div><div class="hint" id="incomeHint">loading real revenue…</div></div>
     <div class="card"><div class="label">Failures</div><div class="value" id="failures">–</div><div class="hint">failed requests</div></div>
     <div class="card"><div class="label">Uptime</div><div class="value" id="uptime">–</div><div class="hint">since start/reset</div></div>
     <div class="card"><div class="label">Proxy / IP rotation</div><div class="value" id="proxies">–</div><div class="hint">proxies in rotation</div></div>
@@ -345,8 +347,8 @@ function load(){
     document.getElementById('visits').textContent = d.visits;
     document.getElementById('clicks').textContent = d.clicks;
     var a=d.adsterra||{};
-    if(a.ok){document.getElementById('income').textContent='$'+Number(a.revenue_30d).toFixed(2);
-      document.getElementById('incomeHint').textContent='today $'+Number(a.revenue_today).toFixed(2)+' · 30d clicks '+a.clicks_30d+' · CPM $'+a.cpm;}
+    if(a.ok){document.getElementById('income').textContent='$'+Number(a.revenue_total).toFixed(2);
+      document.getElementById('incomeHint').textContent='today $'+Number(a.revenue_today).toFixed(2)+' · 30d $'+Number(a.revenue_30d).toFixed(2)+' · clicks '+a.clicks_total;}
     else{document.getElementById('income').textContent='$'+d.est_income_min+'–$'+d.est_income_max;
       document.getElementById('incomeHint').textContent='estimate — '+(a.error||'Adsterra API not connected');}
     document.getElementById('failures').textContent = d.failures;
