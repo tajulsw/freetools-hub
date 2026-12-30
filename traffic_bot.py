@@ -132,7 +132,7 @@ def working_proxies(proxies, limit=60):
     return ok[:limit]
 
 
-def browser_visit(url, identity, proxy, timeout=25):
+def browser_visit(url, identity, proxy, timeout=15):
     """Real headless Chromium visit: JS, cookies and ad scripts run.
     Returns (status, via) or raises if Playwright/Chromium unavailable."""
     from playwright.sync_api import sync_playwright
@@ -160,11 +160,8 @@ def visit(url, identity, proxies, click_through=False, proxy_timeout=20):
     for proxy in candidates:
         try:
             return browser_visit(url, identity, proxy)
-        except ImportError:
-            pass  # no browser engine installed -> plain HTTP below
-        except Exception as e:
-            last_err = e
-            continue
+        except Exception:
+            pass  # browser unavailable/failed -> plain HTTP below, same proxy
         try:
             opener = build_opener(proxy)
             headers = dict(identity)
