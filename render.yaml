@@ -3,7 +3,7 @@ services:
     name: freetools-traffic-bot
     runtime: python
     plan: free
-    buildCommand: echo "no build step needed"
+    buildCommand: pip install -r requirements.txt && python -m playwright install chromium
     startCommand: python render_app.py
     envVars:
       - key: BOT_ENABLED

@@ -132,11 +132,39 @@ def working_proxies(proxies, limit=60):
     return ok[:limit]
 
 
+def browser_visit(url, identity, proxy, timeout=25):
+    """Real headless Chromium visit: JS, cookies and ad scripts run.
+    Returns (status, via) or raises if Playwright/Chromium unavailable."""
+    from playwright.sync_api import sync_playwright
+    proxy_cfg = {"server": proxy if "://" in proxy else "http://" + proxy} if proxy else None
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, proxy=proxy_cfg,
+                                     args=["--no-sandbox", "--disable-dev-shm-usage"])
+        try:
+            ctx = browser.new_context(user_agent=identity["User-Agent"],
+                                      locale=identity["Accept-Language"].split(",")[0])
+            page = ctx.new_page()
+            if identity.get("Referer"):
+                page.set_extra_http_headers({"Referer": identity["Referer"]})
+            resp = page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
+            page.wait_for_timeout(2500)  # let ad scripts fire
+            return (resp.status if resp else 200), (proxy or "direct") + " (browser)"
+        finally:
+            browser.close()
+
+
 def visit(url, identity, proxies, click_through=False, proxy_timeout=20):
     """One visit; tries up to 5 working proxies, direct only if none loaded."""
     candidates = random.sample(proxies, min(len(proxies), 5)) if proxies else [None]
     last_err = None
     for proxy in candidates:
+        try:
+            return browser_visit(url, identity, proxy)
+        except ImportError:
+            pass  # no browser engine installed -> plain HTTP below
+        except Exception as e:
+            last_err = e
+            continue
         try:
             opener = build_opener(proxy)
             headers = dict(identity)

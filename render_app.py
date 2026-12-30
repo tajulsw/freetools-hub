@@ -44,7 +44,6 @@ KEEPALIVE_EVERY = 600      # seconds between self-pings (Render sleeps at 15 min
 
 PROXY_REFRESH = 900        # re-fetch + health-check proxies every 15 min
 STATS_FILE = os.environ.get("STATS_FILE", "stats.json")
-CONTROL_TOKEN = os.environ.get("CONTROL_TOKEN", "")
 
 _running = threading.Event()
 _settings = {"min_wait": SPEED_PRESETS["normal"][0],
@@ -414,18 +413,10 @@ function load(){
   }).catch(function(){ /* keep last values on transient errors */ });
 }
 function control(payload){
-  var tok = localStorage.getItem('controlToken') || '';
-  fetch('/control', {method:'POST', headers:{'Content-Type':'application/json','X-Control-Token':tok},
+  fetch('/control', {method:'POST', headers:{'Content-Type':'application/json'},
                      body: JSON.stringify(payload)})
     .then(function(r){return r.json();})
-    .then(function(d){
-      if(d && d.error==='unauthorized'){
-        var t = prompt('Control password দিন:');
-        if(t){ localStorage.setItem('controlToken', t); control(payload); }
-        return;
-      }
-      setState(d.running); load();
-    });
+    .then(function(d){ setState(d.running); load(); });
 }
 document.getElementById('btnStart').addEventListener('click', function(){ control({action:'start'}); });
 document.getElementById('btnStop').addEventListener('click', function(){ control({action:'stop'}); });
@@ -462,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(adsterra_stats()).encode("utf-8"), "application/json")
         elif path == "/status":
             self._send(json.dumps(snapshot()).encode("utf-8"), "application/json")
-        elif path in ("/start", "/stop", "/reset") and not CONTROL_TOKEN:
+        elif path in ("/start", "/stop", "/reset"):
             if path == "/start":
                 _running.set()
             elif path == "/stop":
@@ -476,7 +467,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps({"ok": True, "action": path,
                                    "running": _running.is_set()}).encode("utf-8"),
                        "application/json")
-        elif path == "/speed" and not CONTROL_TOKEN:
+        elif path == "/speed":
             qs = parse_qs(query)
             v = (qs.get("value", ["normal"])[0] or "normal").lower()
             if v in SPEED_PRESETS:
@@ -491,9 +482,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/control":
-            if CONTROL_TOKEN and self.headers.get("X-Control-Token") != CONTROL_TOKEN:
-                self._send(json.dumps({"ok": False, "error": "unauthorized"}).encode(), "application/json")
-                return
             length = int(self.headers.get("Content-Length", 0) or 0)
             try:
                 data = json.loads(self.rfile.read(length) or b"{}")
