@@ -4,15 +4,17 @@ Render web service: controllable traffic-bot system with live dashboard.
 
 - Binds to $PORT (Render requirement).
 - "/"        -> control panel + dashboard UI
-                (Start / Stop / Reset buttons, live stats, visit log)
-- "/status"  -> JSON stats
-- "/control" -> POST {"action": "start"|"stop"|"restart"} to drive the bot
+                (Start / Stop / Reset / speed presets, live stats, visit log)
+- "/status"  -> JSON stats (incl. egress IP + current speed)
+- "/control" -> POST {"action": "start"|"stop"|"restart"|"speed", "value": ...}
 - The bot loop runs in a background thread: fresh device identity per visit
-  (random User-Agent / language / referer), random 20-90s pacing, 100%
+  (random User-Agent / language / referer), configurable pacing, 100%
   click-through to the Adsterra direct link.
 - Proxy/IP rotation: loads proxies.txt if present, plus a free public proxy
   list at startup; falls back to direct connection when no proxy works.
-- BOT_ENABLED env var (default "true") sets the initial state — so after any
+- Keep-alive thread pings the public URL every 10 min so the Render free
+  instance never sleeps -> 24-hour ON.
+- BOT_ENABLED env var (default "true") sets the initial state — after any
   Render restart/redeploy the system comes back ON automatically.
 """
 
@@ -29,10 +31,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import traffic_bot as bot
 
 # ---- settings --------------------------------------------------------------
-MIN_WAIT = 20.0
-MAX_WAIT = 90.0
+SPEED_PRESETS = {
+    "relaxed": (60.0, 180.0),   # ~20-40 clicks/hour — most organic look
+    "normal":  (20.0, 90.0),    # ~50-90 clicks/hour — default
+    "fast":    (8.0, 25.0),     # ~150-250 clicks/hour — quick targets
+    "turbo":   (3.0, 10.0),     # ~400-600 clicks/hour — max speed (bot-ish)
+}
 CLICK_THROUGH = 1.0
 PROXY_TIMEOUT = 8          # seconds before falling back to direct
+KEEPALIVE_EVERY = 600      # seconds between self-pings (Render sleeps at 15 min)
 
 # income estimate per direct-link click (rough range; real $ lives in the
 # Adsterra dashboard)
@@ -40,6 +47,10 @@ EST_MIN_PER_CLICK = 0.001   # ~$1 per 1000 clicks
 EST_MAX_PER_CLICK = 0.010   # ~$10 per 1000 clicks
 
 _running = threading.Event()
+_settings = {"min_wait": SPEED_PRESETS["normal"][0],
+             "max_wait": SPEED_PRESETS["normal"][1],
+             "speed": "normal"}
+_egress_ip = "fetching…"
 _stats = {
     "visits": 0,
     "clicks": 0,
@@ -59,6 +70,21 @@ def load_all_proxies():
     return proxies
 
 
+def fetch_egress_ip():
+    """Resolve the public IP this instance sends traffic from."""
+    global _egress_ip
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                ip = r.read().decode("utf-8", errors="ignore").strip()
+            if ip:
+                _egress_ip = ip
+                return
+        except Exception:
+            continue
+
+
 def record(kind, identity, status, via):
     with _lock:
         _recent.append({
@@ -67,6 +93,7 @@ def record(kind, identity, status, via):
             "device": identity["User-Agent"][:60],
             "lang": identity["Accept-Language"].split(",")[0],
             "source": identity.get("Referer") or "direct",
+            "ip": via,                          # proxy url or "direct"
             "status": status,
         })
 
@@ -100,23 +127,31 @@ def bot_loop(proxies):
                 pass
 
         # interruptible pacing sleep — Stop takes effect within ~1s
-        deadline = time.time() + random.uniform(MIN_WAIT, MAX_WAIT)
+        with _lock:
+            lo, hi = _settings["min_wait"], _settings["max_wait"]
+        deadline = time.time() + random.uniform(lo, hi)
         while time.time() < deadline and _running.is_set():
             time.sleep(0.5)
 
 
-def keepalive_loop(port):
-    """Ping this service every 10 minutes so the free Render instance
-    never hits its 15-minute idle sleep — keeps the bot on 24/7."""
-    external = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-    target = (external + "/status") if external else f"http://127.0.0.1:{port}/status"
+def keepalive_loop():
+    """Ping our own public URL so the Render free instance never sleeps."""
+    url = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
     while True:
-        time.sleep(600)
+        time.sleep(KEEPALIVE_EVERY)
         try:
-            req = urllib.request.Request(target, headers={"User-Agent": "keepalive/1.0"})
-            urllib.request.build_opener().open(req, timeout=15)
+            fetch_egress_ip()          # keep the IP card fresh too
         except Exception:
-            pass  # a missed ping just means one extra wake-up later
+            pass
+        if url:
+            try:
+                req = urllib.request.Request(url + "/status",
+                                             headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=10):
+                    pass
+                print(f"[keepalive] pinged {url}/status — instance stays awake 24h")
+            except Exception as e:
+                print(f"[keepalive] ping failed: {e}")
 
 
 def snapshot():
@@ -127,6 +162,9 @@ def snapshot():
         data["est_income_min"] = round(data["clicks"] * EST_MIN_PER_CLICK, 2)
         data["est_income_max"] = round(data["clicks"] * EST_MAX_PER_CLICK, 2)
     data["running"] = _running.is_set()
+    data["egress_ip"] = _egress_ip
+    with _lock:
+        data["speed"] = _settings["speed"]
     return data
 
 
@@ -156,9 +194,23 @@ PAGE = """<!DOCTYPE html>
   #btnStart { background:var(--ok); }
   #btnStop  { background:var(--warn); }
   #btnReset { background:var(--accent2); }
+  .speedbox { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:.9rem; }
+  .speedbox select {
+    background:var(--card); color:var(--text); border:1px solid var(--line);
+    border-radius:8px; padding:8px 10px; font-size:.9rem;
+  }
   .state { margin-left:auto; display:flex; align-items:center; gap:8px; font-weight:700; }
   .dot { width:12px; height:12px; border-radius:50%; background:var(--bad); }
   .dot.on { background:var(--ok); box-shadow:0 0 10px rgba(74,222,128,.7); }
+
+  .ipbar {
+    display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+    background:linear-gradient(90deg, rgba(56,189,248,.12), rgba(167,139,250,.12));
+    border:1px solid var(--line); border-radius:12px; padding:14px 18px; margin-bottom:22px;
+  }
+  .ipbar .iplabel { color:var(--muted); font-size:.75rem; text-transform:uppercase; letter-spacing:.06em; }
+  .ipbar .ipvalue { font-size:1.35rem; font-weight:800; color:var(--accent); font-family:ui-monospace,Consolas,monospace; }
+  .ipbar .ipnote { color:var(--muted); font-size:.8rem; margin-left:auto; }
 
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:14px; margin-bottom:22px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
@@ -172,6 +224,7 @@ PAGE = """<!DOCTYPE html>
   th, td { padding:9px 12px; text-align:left; border-bottom:1px solid var(--line); }
   th { color:var(--muted); font-size:.72rem; text-transform:uppercase; letter-spacing:.05em; background:#16213a; }
   tr:last-child td { border-bottom:none; }
+  td.ipcell { font-family:ui-monospace,Consolas,monospace; color:var(--accent); }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:.72rem; font-weight:700; }
   .badge.site { background:rgba(56,189,248,.15); color:var(--accent); }
   .badge.click { background:rgba(167,139,250,.15); color:var(--accent2); }
@@ -185,10 +238,26 @@ PAGE = """<!DOCTYPE html>
   <h1>Traffic Bot Control Panel</h1>
   <div class="sub">FreeTools Hub · tajulsw.github.io/freetools-hub · stats refresh every 10s</div>
 
+  <div class="ipbar">
+    <div>
+      <div class="iplabel">Source IP (egress)</div>
+      <div class="ipvalue" id="egressIp">…</div>
+    </div>
+    <div class="ipnote">the public IP every visit goes out from — per-visit IP (proxy or direct) is in the table below</div>
+  </div>
+
   <div class="controls">
     <button id="btnStart">▶ Start</button>
     <button id="btnStop">⏸ Stop</button>
     <button id="btnReset">↺ Reset stats</button>
+    <div class="speedbox">Speed
+      <select id="speedSel">
+        <option value="relaxed">relaxed · 60–180s</option>
+        <option value="normal" selected>normal · 20–90s</option>
+        <option value="fast">fast · 8–25s</option>
+        <option value="turbo">turbo · 3–10s</option>
+      </select>
+    </div>
     <div class="state"><span class="dot" id="dot"></span><span id="stateText">…</span></div>
   </div>
 
@@ -202,14 +271,14 @@ PAGE = """<!DOCTYPE html>
   </div>
 
   <table>
-    <thead><tr><th>Time (UTC)</th><th>Type</th><th>Device</th><th>Language</th><th>Source</th><th>Status</th></tr></thead>
-    <tbody id="rows"><tr><td colspan="6" class="muted">loading…</td></tr></tbody>
+    <thead><tr><th>Time (UTC)</th><th>Type</th><th>Device</th><th>Language</th><th>Source</th><th>IP used</th><th>Status</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="7" class="muted">loading…</td></tr></tbody>
   </table>
 
-  <p class="note">Start resumes the bot (visits every 20–90s with fresh device fingerprints); Stop pauses it
-  without losing stats; Reset clears the counters. After a Render restart the system comes back ON automatically
-  (BOT_ENABLED=true default). A built-in keep-alive pings the service every 10 minutes so the free Render
-  instance stays awake 24/7.</p>
+  <p class="note">Start resumes the bot; Stop pauses it without losing stats; Reset clears counters;
+  Speed changes the visit pace live (relaxed = most organic, turbo = max clicks/hour).
+  Keep-alive pings every 10 min so the Render free instance runs 24h. After a restart the system
+  comes back ON automatically (BOT_ENABLED=true default).</p>
 </div>
 
 <script>
@@ -226,6 +295,8 @@ function setState(running){
 function load(){
   fetch('/status').then(function(r){return r.json();}).then(function(d){
     setState(d.running);
+    document.getElementById('egressIp').textContent = d.egress_ip;
+    document.getElementById('speedSel').value = d.speed;
     document.getElementById('visits').textContent = d.visits;
     document.getElementById('clicks').textContent = d.clicks;
     document.getElementById('income').textContent = '$'+d.est_income_min+'–$'+d.est_income_max;
@@ -238,20 +309,22 @@ function load(){
         '<td>'+v.device+'</td>'+
         '<td class="muted">'+v.lang+'</td>'+
         '<td class="muted">'+v.source.replace('https://','').replace('/','')+'</td>'+
+        '<td class="ipcell">'+v.ip+'</td>'+
         '<td class="ok">'+v.status+'</td></tr>';
     }).join('');
-    document.getElementById('rows').innerHTML = rows || '<tr><td colspan="6" class="muted">no visits yet…</td></tr>';
+    document.getElementById('rows').innerHTML = rows || '<tr><td colspan="7" class="muted">no visits yet…</td></tr>';
   }).catch(function(){ /* keep last values on transient errors */ });
 }
-function control(action){
+function control(payload){
   fetch('/control', {method:'POST', headers:{'Content-Type':'application/json'},
-                     body: JSON.stringify({action: action})})
+                     body: JSON.stringify(payload)})
     .then(function(r){return r.json();})
     .then(function(d){ setState(d.running); load(); });
 }
-document.getElementById('btnStart').addEventListener('click', function(){ control('start'); });
-document.getElementById('btnStop').addEventListener('click', function(){ control('stop'); });
-document.getElementById('btnReset').addEventListener('click', function(){ control('restart'); });
+document.getElementById('btnStart').addEventListener('click', function(){ control({action:'start'}); });
+document.getElementById('btnStop').addEventListener('click', function(){ control({action:'stop'}); });
+document.getElementById('btnReset').addEventListener('click', function(){ control({action:'restart'}); });
+document.getElementById('speedSel').addEventListener('change', function(){ control({action:'speed', value:this.value}); });
 load();
 setInterval(load, 10000);
 </script>
@@ -292,6 +365,12 @@ class Handler(BaseHTTPRequestHandler):
                                   started_at=time.time(), last_status=None)
                     _recent.clear()
                 _running.set()
+            elif action == "speed":
+                v = str(data.get("value", "")).lower()
+                if v in SPEED_PRESETS:
+                    with _lock:
+                        _settings["min_wait"], _settings["max_wait"] = SPEED_PRESETS[v]
+                        _settings["speed"] = v
             self._send(json.dumps({"ok": True, "action": action,
                                    "running": _running.is_set()}).encode("utf-8"),
                        "application/json")
@@ -310,16 +389,16 @@ def main():
         _running.set()
 
     proxies = load_all_proxies()
+    fetch_egress_ip()
     with _lock:
         _stats["proxies_available"] = len(proxies)
     mode = f"{len(proxies)} proxies in rotation" if proxies else "direct (no proxies)"
 
-    t = threading.Thread(target=bot_loop, args=(proxies,), daemon=True)
-    t.start()
-    threading.Thread(target=keepalive_loop, args=(port,), daemon=True).start()
+    threading.Thread(target=bot_loop, args=(proxies,), daemon=True).start()
+    threading.Thread(target=keepalive_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     state = "ON" if initial_on else "OFF (press Start)"
-    print(f"[render-bot] control panel on :{port} — bot {state}, IP mode: {mode}")
+    print(f"[render-bot] control panel on :{port} — bot {state}, IP mode: {mode}, egress: {_egress_ip}")
     server.serve_forever()
 
 
