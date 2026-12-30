@@ -4,6 +4,11 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="description" content="FreeTools Hub — hand-picked free tools and resources to boost your online income. Updated daily.">
+<meta property="og:title" content="FreeTools Hub — Free Tools &amp; Resources">
+<meta property="og:description" content="Hand-picked free tools and resources to boost your online income. Updated daily.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://tajulsw.github.io/freetools-hub/">
+<meta name="twitter:card" content="summary">
 <title>FreeTools Hub — Free Tools &amp; Resources</title>
 
 <!-- ============================================================
@@ -149,6 +154,51 @@
     .ad-slot { max-width: 100%; }
     header { padding: 32px 0 20px; }
   }
+
+  /* Exit-intent modal — catches visitors about to leave and sends them
+     to the Adsterra direct link */
+  .exit-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, .82);
+    z-index: 999;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .exit-card {
+    position: relative;
+    background: var(--card);
+    border: 1px solid #334155;
+    border-radius: 16px;
+    padding: 32px 28px;
+    max-width: 420px;
+    text-align: center;
+  }
+  .exit-close {
+    position: absolute;
+    top: 6px;
+    right: 12px;
+    background: none;
+    border: none;
+    color: var(--muted);
+    font-size: 1.7rem;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .exit-close:hover { color: var(--text); }
+  .exit-card h3 { font-size: 1.3rem; margin-bottom: 8px; }
+  .exit-card p { color: var(--muted); margin-bottom: 20px; font-size: 0.95rem; }
+  .exit-card a.exit-btn {
+    display: inline-block;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    color: #0f172a;
+    font-weight: 700;
+    text-decoration: none;
+    padding: 12px 28px;
+    border-radius: 10px;
+  }
 </style>
 </head>
 <body>
@@ -240,6 +290,37 @@
      ADSERRA: Social Bar script usually goes right before </body>.
      Paste the code from your Adsterra dashboard here.
      ============================================================ -->
+
+<!-- Exit-intent popup → Adsterra direct link -->
+<div id="exitModal" class="exit-modal" role="dialog" aria-modal="true" aria-labelledby="exitTitle">
+  <div class="exit-card">
+    <button id="exitClose" class="exit-close" aria-label="Close">&times;</button>
+    <h3 id="exitTitle">Wait! Before you go…</h3>
+    <p>Check out today's free offer — it takes less than a minute to open.</p>
+    <a class="exit-btn" href="https://full-measure.org/4/59b51083ff5345c82ff0762dbe16f845" target="_blank" rel="noopener">Open Free Offer →</a>
+  </div>
+</div>
+
+<script>
+(function () {
+  var modal = document.getElementById('exitModal');
+  var shown = false;
+  function show() {
+    if (shown) return;
+    shown = true;
+    modal.style.display = 'flex';
+  }
+  // Desktop: mouse leaves the top of the viewport
+  document.addEventListener('mouseout', function (e) {
+    if (!e.relatedTarget && e.clientY <= 0) show();
+  });
+  // Mobile / fallback: show after 30 seconds on the page
+  setTimeout(show, 30000);
+  document.getElementById('exitClose').addEventListener('click', function () {
+    modal.style.display = 'none';
+  });
+})();
+</script>
 
 </body>
 </html>
