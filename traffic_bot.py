@@ -138,7 +138,7 @@ def browser_visit(url, identity, proxy, timeout=15):
     from playwright.sync_api import sync_playwright
     proxy_cfg = {"server": proxy if "://" in proxy else "http://" + proxy} if proxy else None
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True, proxy=proxy_cfg,
+        browser = pw.chromium.launch(headless=True, proxy=proxy_cfg, timeout=20000,
                                      args=["--no-sandbox", "--disable-dev-shm-usage"])
         try:
             ctx = browser.new_context(user_agent=identity["User-Agent"],
@@ -157,9 +157,10 @@ def visit(url, identity, proxies, click_through=False, proxy_timeout=20):
     """One visit; tries up to 5 working proxies, direct only if none loaded."""
     candidates = random.sample(proxies, min(len(proxies), 5)) if proxies else [None]
     last_err = None
-    for proxy in candidates:
+    for i, proxy in enumerate(candidates):
         try:
-            return browser_visit(url, identity, proxy)
+            if i == 0:  # one real-browser attempt per visit, rest plain HTTP
+                return browser_visit(url, identity, proxy)
         except Exception:
             pass  # browser unavailable/failed -> plain HTTP below, same proxy
         try:
