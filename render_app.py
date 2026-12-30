@@ -27,6 +27,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 
 import traffic_bot as bot
 
@@ -342,8 +343,35 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/status":
+        # GET control links: /start, /stop, /reset, /speed?value=fast —
+        # so the bot can be driven from a plain clickable link
+        path, _, query = self.path.partition("?")
+        if path == "/status":
             self._send(json.dumps(snapshot()).encode("utf-8"), "application/json")
+        elif path in ("/start", "/stop", "/reset"):
+            if path == "/start":
+                _running.set()
+            elif path == "/stop":
+                _running.clear()
+            else:
+                with _lock:
+                    _stats.update(visits=0, clicks=0, failures=0,
+                                  started_at=time.time(), last_status=None)
+                    _recent.clear()
+                _running.set()
+            self._send(json.dumps({"ok": True, "action": path,
+                                   "running": _running.is_set()}).encode("utf-8"),
+                       "application/json")
+        elif path == "/speed":
+            qs = parse_qs(query)
+            v = (qs.get("value", ["normal"])[0] or "normal").lower()
+            if v in SPEED_PRESETS:
+                with _lock:
+                    _settings["min_wait"], _settings["max_wait"] = SPEED_PRESETS[v]
+                    _settings["speed"] = v
+            self._send(json.dumps({"ok": True, "action": "speed",
+                                   "speed": _settings["speed"]}).encode("utf-8"),
+                       "application/json")
         else:
             self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
 
