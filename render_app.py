@@ -25,7 +25,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
@@ -62,6 +62,7 @@ _stats = {
 }
 _recent = deque(maxlen=60)   # recent visit log (newest last)
 _lock = threading.Lock()
+_adsterra_cache = {"at": 0, "data": None}
 
 
 def load_all_proxies():
@@ -155,6 +156,48 @@ def keepalive_loop():
                 print(f"[keepalive] ping failed: {e}")
 
 
+def adsterra_stats():
+    """Real Adsterra revenue via Publisher API (token in env, never exposed)."""
+    now=time.time()
+    if _adsterra_cache["data"] is not None and now-_adsterra_cache["at"]<300:
+        return _adsterra_cache["data"]
+    token=os.environ.get("ADSTERRA_API_TOKEN","").strip()
+    if not token:
+        data={"ok":False,"error":"ADSTERRA_API_TOKEN not set"}
+        _adsterra_cache.update(at=now,data=data); return data
+    today=datetime.now(timezone.utc).date()
+    start=today-timedelta(days=29)
+    url=("https://api3.adsterratools.com/publisher/stats.json"
+         f"?start_date={start.isoformat()}&finish_date={today.isoformat()}&group_by[]=date")
+    try:
+        req=urllib.request.Request(url,headers={"X-API-Key":token,"Accept":"application/json","User-Agent":"Mozilla/5.0"})
+        with urllib.request.urlopen(req,timeout=15) as r:
+            raw=json.loads(r.read().decode("utf-8",errors="ignore") or "{}")
+        items=raw if isinstance(raw,list) else raw.get("items") or raw.get("data") or raw.get("stats") or []
+        if isinstance(items,dict): items=list(items.values())
+        def num(x):
+            try: return float(str(x).replace("$","").replace(",",""))
+            except Exception: return 0.0
+        rev=imp=clk=0.0; today_rev=0.0; rows=[]
+        for it in items:
+            if not isinstance(it,dict): continue
+            r_=num(it.get("revenue",it.get("income",it.get("earnings",0))))
+            i_=num(it.get("impressions",it.get("impression",0)))
+            c_=num(it.get("clicks",it.get("click",0)))
+            d=str(it.get("date",""))[:10]
+            rev+=r_; imp+=i_; clk+=c_
+            if d==today.isoformat(): today_rev+=r_
+            rows.append({"date":d,"revenue":round(r_,4),"impressions":int(i_),"clicks":int(c_)})
+        data={"ok":True,"revenue_30d":round(rev,4),"revenue_today":round(today_rev,4),
+              "impressions_30d":int(imp),"clicks_30d":int(clk),
+              "cpm":round(rev/imp*1000,4) if imp else 0,
+              "ctr":round(clk/imp*100,3) if imp else 0,
+              "days":rows[-30:],"updated_at":datetime.now(timezone.utc).isoformat()}
+    except Exception as e:
+        data={"ok":False,"error":str(e)[:200]}
+    _adsterra_cache.update(at=now,data=data); return data
+
+
 def snapshot():
     with _lock:
         data = dict(_stats)
@@ -162,6 +205,7 @@ def snapshot():
         data["uptime_seconds"] = round(time.time() - data["started_at"])
         data["est_income_min"] = round(data["clicks"] * EST_MIN_PER_CLICK, 2)
         data["est_income_max"] = round(data["clicks"] * EST_MAX_PER_CLICK, 2)
+    data["adsterra"] = adsterra_stats()
     data["running"] = _running.is_set()
     data["egress_ip"] = _egress_ip
     with _lock:
@@ -265,7 +309,7 @@ PAGE = """<!DOCTYPE html>
   <div class="cards">
     <div class="card"><div class="label">Site visits</div><div class="value" id="visits">–</div><div class="hint">pages loaded</div></div>
     <div class="card"><div class="label">Direct-link clicks</div><div class="value" id="clicks">–</div><div class="hint">to Adsterra offer</div></div>
-    <div class="card"><div class="label">Est. income</div><div class="value ok" id="income">–</div><div class="hint">estimate — real $ in Adsterra dashboard</div></div>
+    <div class="card"><div class="label">Real income (Adsterra)</div><div class="value ok" id="income">–</div><div class="hint" id="incomeHint">loading real revenue…</div></div>
     <div class="card"><div class="label">Failures</div><div class="value" id="failures">–</div><div class="hint">failed requests</div></div>
     <div class="card"><div class="label">Uptime</div><div class="value" id="uptime">–</div><div class="hint">since start/reset</div></div>
     <div class="card"><div class="label">Proxy / IP rotation</div><div class="value" id="proxies">–</div><div class="hint">proxies in rotation</div></div>
@@ -300,7 +344,11 @@ function load(){
     document.getElementById('speedSel').value = d.speed;
     document.getElementById('visits').textContent = d.visits;
     document.getElementById('clicks').textContent = d.clicks;
-    document.getElementById('income').textContent = '$'+d.est_income_min+'–$'+d.est_income_max;
+    var a=d.adsterra||{};
+    if(a.ok){document.getElementById('income').textContent='$'+Number(a.revenue_30d).toFixed(2);
+      document.getElementById('incomeHint').textContent='today $'+Number(a.revenue_today).toFixed(2)+' · 30d clicks '+a.clicks_30d+' · CPM $'+a.cpm;}
+    else{document.getElementById('income').textContent='$'+d.est_income_min+'–$'+d.est_income_max;
+      document.getElementById('incomeHint').textContent='estimate — '+(a.error||'Adsterra API not connected');}
     document.getElementById('failures').textContent = d.failures;
     document.getElementById('uptime').textContent = fmtUptime(d.uptime_seconds);
     document.getElementById('proxies').textContent = d.proxies_available;
@@ -353,6 +401,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "visits": d["visits"], "clicks": d["clicks"],
                                    "egress_ip": d["egress_ip"]}).encode("utf-8"),
                        "application/json")
+        elif path == "/adsterra":
+            self._send(json.dumps(adsterra_stats()).encode("utf-8"), "application/json")
         elif path == "/status":
             self._send(json.dumps(snapshot()).encode("utf-8"), "application/json")
         elif path in ("/start", "/stop", "/reset"):
