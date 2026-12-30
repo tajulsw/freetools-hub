@@ -110,7 +110,7 @@ def build_opener(proxy):
     return urllib.request.build_opener(proxy_handler)
 
 
-def visit(url, identity, proxies, click_through=False):
+def visit(url, identity, proxies, click_through=False, proxy_timeout=20):
     """One visit; tries a random proxy first, falls back to direct."""
     candidates = [random.choice(proxies)] if proxies else []
     candidates.append(None)  # direct fallback
@@ -122,7 +122,8 @@ def visit(url, identity, proxies, click_through=False):
             if not headers.get("Referer"):
                 headers.pop("Referer", None)
             req = urllib.request.Request(url, headers=headers)
-            with opener.open(req, timeout=20) as resp:
+            timeout = proxy_timeout if proxy else 20
+            with opener.open(req, timeout=timeout) as resp:
                 return resp.status, proxy or "direct"
         except Exception as e:  # proxy dead / network issue -> fallback
             last_err = e
